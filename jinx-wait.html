@@ -1,0 +1,72 @@
+"""Role-based access control. Env ADMIN_ID users are super admins; other staff live in the `administrators` table."""
+from __future__ import annotations
+
+import time
+from collections.abc import Iterable
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from app.database.models import Administrator
+
+ALL = "*"
+ROLE_PERMS: dict[str, set[str]] = {
+    "super_admin": {ALL},
+    "admin": {"sales.manage", "panels.manage", "users.view", "users.manage", "finance.view", "finance.manage", "support.manage",
+              "broadcast.send", "settings.manage", "stats.view", "content.manage"},
+    "finance": {"finance.view", "finance.manage", "users.view", "stats.view"},
+    "support": {"support.manage", "users.view"},
+    "sales": {"sales.manage", "stats.view", "content.manage", "users.view"},
+    "analyst": {"stats.view", "finance.view", "users.view"},
+}
+ROLE_LABELS = {"super_admin": "مدیر ارشد", "admin": "مدیر", "finance": "مالی", "support": "پشتیبان", "sales": "فروش", "analyst": "تحلیلگر (فقط‌خواندنی)"}
+
+
+def role_allows(role: str | None, perm: str) -> bool:
+    perms = ROLE_PERMS.get(role or "", set())
+    return ALL in perms or perm in perms
+
+
+class Rbac:
+    def __init__(self, session_factory: async_sessionmaker[AsyncSession], env_admin_ids: Iterable[int], ttl: float = 20.0):
+        self._sf, self._env, self._ttl = session_factory, set(env_admin_ids), ttl
+        self._cache: dict[int, tuple[float, str | None]] = {}
+
+    async def role_of(self, user_id: int | None) -> str | None:
+        if user_id is None:
+            return None
+        if user_id in self._env:
+            return "super_admin"
+        hit = self._cache.get(user_id)
+        if hit and time.monotonic() - hit[0] < self._ttl:
+            return hit[1]
+        async with self._sf() as s:
+            role = (await s.execute(select(Administrator.role).where(Administrator.telegram_id == user_id))).scalar_one_or_none()
+        role = role if role in ROLE_PERMS and role != "super_admin" else None     # only env admins are super admins
+        self._cache[user_id] = (time.monotonic(), role)
+        return role
+
+    async def is_staff(self, user_id: int | None) -> bool:
+        return (await self.role_of(user_id)) is not None
+
+    async def can(self, user_id: int | None, perm: str) -> bool:
+        return role_allows(await self.role_of(user_id), perm)
+
+    def forget(self, user_id: int) -> None:
+        self._cache.pop(user_id, None)
+
+    async def set_role(self, session: AsyncSession, user_id: int, role: str) -> None:
+        if role not in ROLE_PERMS or role == "super_admin":
+            raise ValueError("invalid role")
+        row = (await session.execute(select(Administrator).where(Administrator.telegram_id == user_id))).scalar_one_or_none()
+        if row is None:
+            session.add(Administrator(telegram_id=user_id, role=role))
+        else:
+            row.role = role
+        self.forget(user_id)
+
+    async def remove(self, session: AsyncSession, user_id: int) -> None:
+        row = (await session.execute(select(Administrator).where(Administrator.telegram_id == user_id))).scalar_one_or_none()
+        if row is not None and user_id not in self._env:
+            await session.delete(row)
+        self.forget(user_id)

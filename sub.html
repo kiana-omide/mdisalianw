@@ -1,0 +1,86 @@
+"""Financial / sales reports with Tehran-time period boundaries and CSV export. All amounts are integers."""
+from __future__ import annotations
+
+import csv
+import io
+from datetime import datetime, timedelta
+
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.database.models import (Customer, CreditTransaction, Order, OrderStatus, Panel, Plan, ReferralCommission, StarPayment, Subscription,
+                                 Topup, TrialGrant, WalletTransaction)
+from app.utils.formatters import TEHRAN
+from app.utils.jalali import gregorian_to_jalali
+
+PAID = (OrderStatus.PAID, OrderStatus.PROCESSING, OrderStatus.DELIVERED, OrderStatus.DELIVERY_FAILED)
+
+
+def period_bounds(kind: str, now: datetime) -> tuple[datetime, datetime]:
+    """day = since 00:00 Tehran today; week = last 7 days; month = since the first day of the current JALALI month."""
+    local = now.astimezone(TEHRAN)
+    midnight = local.replace(hour=0, minute=0, second=0, microsecond=0)
+    if kind == "day":
+        start = midnight
+    elif kind == "week":
+        start = midnight - timedelta(days=6)
+    elif kind == "month":
+        _, _, jd = gregorian_to_jalali(local.year, local.month, local.day)
+        start = midnight - timedelta(days=jd - 1)
+    else:
+        raise ValueError(kind)
+    return start.astimezone(now.tzinfo), now
+
+
+async def sales_report(s: AsyncSession, start: datetime, end: datetime) -> dict:
+    base = [Order.paid_at >= start, Order.paid_at <= end, Order.payment_method != "trial"]
+    gross_row = (await s.execute(select(func.count(Order.id), func.coalesce(func.sum(Order.amount), 0), func.coalesce(func.sum(Order.discount_amount), 0))
+                                 .where(Order.status.in_(PAID + (OrderStatus.REFUNDED,)), Order.currency == "IRT", *base))).one()
+    refunded = (await s.execute(select(func.count(Order.id), func.coalesce(func.sum(Order.amount), 0)).where(
+        Order.status == OrderStatus.REFUNDED, Order.currency == "IRT", *base))).one()
+    stars = (await s.execute(select(func.count(StarPayment.id), func.coalesce(func.sum(StarPayment.amount), 0)).where(
+        StarPayment.created_at >= start, StarPayment.created_at <= end, StarPayment.status == "paid"))).one()
+    stars_ref = (await s.execute(select(func.coalesce(func.sum(StarPayment.amount), 0)).where(
+        StarPayment.refunded_at >= start, StarPayment.refunded_at <= end, StarPayment.status == "refunded"))).scalar_one()
+    topups = (await s.execute(select(func.count(Topup.id), func.coalesce(func.sum(Topup.amount_toman), 0)).where(
+        Topup.status == "approved", Topup.reviewed_at >= start, Topup.reviewed_at <= end))).one()
+    spent = (await s.execute(select(func.coalesce(func.sum(-WalletTransaction.amount), 0)).where(
+        WalletTransaction.kind.in_(["purchase", "renewal"]), WalletTransaction.created_at >= start, WalletTransaction.created_at <= end))).scalar_one()
+    commissions = (await s.execute(select(func.coalesce(func.sum(ReferralCommission.commission_amount_toman), 0)).where(
+        ReferralCommission.status.in_(["CREDITED", "REVERSED", "RECOVERY_PENDING"]), ReferralCommission.created_at >= start, ReferralCommission.created_at <= end))).scalar_one()
+    credit = (await s.execute(select(func.coalesce(func.sum(CreditTransaction.amount), 0)).where(
+        CreditTransaction.created_at >= start, CreditTransaction.created_at <= end))).scalar_one()
+    by_panel = (await s.execute(select(Panel.code, func.count(Order.id), func.coalesce(func.sum(Order.amount), 0)).join(Panel, Panel.id == Order.panel_id)
+                                .where(Order.status.in_(PAID), Order.currency == "IRT", *base).group_by(Panel.code))).all()
+    by_product = (await s.execute(select(Plan.name, func.count(Order.id), func.coalesce(func.sum(Order.amount), 0)).join(Plan, Plan.id == Order.plan_id)
+                                  .where(Order.status.in_(PAID), Order.currency == "IRT", *base).group_by(Plan.name))).all()
+    gross, discount = int(gross_row[1]), int(gross_row[2])
+    return {
+        "orders": int(gross_row[0]), "gross_toman": gross, "discount_toman": discount, "refund_count": int(refunded[0]), "refund_toman": int(refunded[1]),
+        "net_toman": gross - int(refunded[1]), "stars_count": int(stars[0]), "stars_amount": int(stars[1]), "stars_refunded": int(stars_ref),
+        "deposits_count": int(topups[0]), "deposits_toman": int(topups[1]), "wallet_spent_toman": int(spent), "referral_commission_toman": int(commissions),
+        "viva_credit_net": int(credit), "by_panel": [(c, int(n), int(t)) for c, n, t in by_panel], "by_product": [(c, int(n), int(t)) for c, n, t in by_product],
+    }
+
+
+async def orders_csv(s: AsyncSession, start: datetime, end: datetime) -> bytes:
+    rows = (await s.execute(select(Order).where(Order.created_at >= start, Order.created_at <= end).order_by(Order.id))).scalars().unique().all()
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(["order_id", "created_at", "user_id", "plan", "kind", "method", "currency", "amount", "discount", "status", "panel_id"])
+    for o in rows:
+        w.writerow([o.public_order_id, o.created_at.isoformat() if o.created_at else "", o.telegram_user_id, (o.plan_snapshot or {}).get("name", ""),
+                    o.kind, o.payment_method, o.currency, o.amount, o.discount_amount, o.status, o.panel_id or ""])
+    return ("\ufeff" + buf.getvalue()).encode("utf-8")        # BOM so Excel shows Persian text correctly
+
+
+async def dashboard(s: AsyncSession, now: datetime) -> dict:
+    users = (await s.execute(select(func.count(Customer.id)))).scalar_one()
+    active = (await s.execute(select(func.count(Subscription.id)).where(Subscription.status == "active",
+                                                                          (Subscription.expires_at.is_(None)) | (Subscription.expires_at > now)))).scalar_one()
+    soon = (await s.execute(select(func.count(Subscription.id)).where(Subscription.status == "active", Subscription.expires_at > now,
+                                                                        Subscription.expires_at < now + timedelta(days=3)))).scalar_one()
+    trials = (await s.execute(select(func.count(TrialGrant.id)))).scalar_one()
+    d0, _ = period_bounds("day", now)
+    today = await sales_report(s, d0, now)
+    return {"users": users, "active_services": active, "expiring_3d": soon, "trials": trials, "today": today}

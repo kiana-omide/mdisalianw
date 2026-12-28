@@ -1,0 +1,24 @@
+"""First-start seeding from optional environment variables. Never overwrites values an admin already set."""
+from __future__ import annotations
+
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from app.config.settings import Settings
+from app.database import repositories as repo
+from app.services import settings_service as cfg
+
+
+async def seed_card_from_env(sf: async_sessionmaker[AsyncSession], settings: Settings) -> bool:
+    """INITIAL_CARD_NUMBER / INITIAL_CARD_HOLDER (Railway Variables) -> settings, only when the DB has no card yet.
+    The card is NOT enabled automatically: the owner switches card-to-card on explicitly after checking Telegram policy."""
+    digits = settings.initial_card_number
+    if not digits or len(digits) < 12:
+        return False
+    async with sf() as s, s.begin():
+        if (await cfg.get(s, "card_number")).strip():
+            return False
+        await repo.set_setting(s, "card_number", " ".join(digits[i:i + 4] for i in range(0, len(digits), 4)))
+        if settings.initial_card_holder and not (await cfg.get(s, "card_holder")).strip():
+            await repo.set_setting(s, "card_holder", settings.initial_card_holder)
+        await repo.audit(s, 0, "setting:card_number", "seeded from INITIAL_CARD_NUMBER")
+    return True

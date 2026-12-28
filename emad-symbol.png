@@ -1,0 +1,335 @@
+"""Multi-panel core: one independent adapter per panel, capability registry, allocation and safe failover.
+
+Every service stores the panel that owns it (panel_id); inquiries, renewals, traffic changes and deactivation are
+always routed to THAT panel. An error on one panel is logged against that panel only."""
+from __future__ import annotations
+
+import logging
+import os
+import re
+import uuid
+from dataclasses import dataclass, field
+
+import httpx
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from app.database import repositories as repo
+from app.database.models import Panel, PanelCapability, PanelEvent, Plan, ProductPanel, Subscription
+from app.services.group_service import GroupService
+from app.services.panel_auth import ApiKeyAuth
+from app.services.panel_client import PanelClient, PanelError, PanelNotFound
+from app.services.user_service import UserService, build_create_payload
+from app.utils.security import SecretBox
+
+log = logging.getLogger(__name__)
+
+CAPABILITIES = ("list_groups", "create_user", "get_user", "get_usage", "extend", "add_traffic", "disable", "enable", "delete", "subscription_url")
+CORE_CAPABILITIES = {"list_groups", "create_user", "get_user", "subscription_url"}
+
+
+class PanelConfigError(Exception):
+    """Panel row is unusable (missing secret, bad URL...)."""
+
+
+@dataclass
+class PanelHandle:
+    panel_id: int
+    code: str
+    client: PanelClient
+    users: UserService
+    groups: GroupService
+    fingerprint: str = ""
+
+
+@dataclass
+class Choice:
+    panel: Panel
+    group_ids: list[int]
+    reason: str = ""
+
+
+class NoPanelAvailable(Exception):
+    """No active panel can currently sell this product."""
+
+
+def validate_api_base_url(url: str) -> str:
+    u = (url or "").strip().rstrip("/")
+    if not re.match(r"^https://[A-Za-z0-9.-]+(:\d+)?(/[A-Za-z0-9_./-]*)?$", u):
+        raise PanelConfigError("API Base URL must be an https URL")
+    if "/dashboard" in u or "#" in u:
+        raise PanelConfigError("this looks like a DASHBOARD url, not an API base url")
+    return u
+
+
+def normalize_dashboard_or_host(url: str) -> str:
+    """For bootstrapping from EMAD_PANEL_URL: a pasted dashboard link is reduced to the host, which is then probed, not assumed."""
+    u = (url or "").strip()
+    u = re.sub(r"/dashboard.*$", "", u)
+    return u.rstrip("/")
+
+
+class PanelRegistry:
+    def __init__(self, session_factory: async_sessionmaker[AsyncSession], box: SecretBox, env: dict | None = None,
+                 transports: dict | None = None):
+        self._sf, self._box = session_factory, box
+        self._env = dict(os.environ) if env is None else env
+        self._transports = transports or {}          # tests: {panel_code: httpx.MockTransport}
+        self._handles: dict[int, PanelHandle] = {}
+
+    # ---------------- construction ----------------
+    def _secret_for(self, p: Panel) -> str:
+        if p.secret_env and self._env.get(p.secret_env):
+            return self._env[p.secret_env]
+        if p.secret_enc:
+            if not self._box.enabled:
+                raise PanelConfigError("panel secret is encrypted but FERNET_KEY is not configured")
+            return self._box.decrypt(p.secret_enc)
+        raise PanelConfigError(f"no secret configured for panel {p.code}")
+
+    async def handle(self, panel_id: int) -> PanelHandle:
+        async with self._sf() as s:
+            p = await s.get(Panel, panel_id)
+        if p is None:
+            raise PanelConfigError(f"unknown panel {panel_id}")
+        fp = f"{p.api_base_url}|{p.secret_env}|{(p.secret_enc or '')[:12]}|{p.timeout_seconds}|{p.max_retries}"
+        cached = self._handles.get(panel_id)
+        if cached and cached.fingerprint == fp:
+            return cached
+        if cached:
+            await cached.client.close()
+        client = PanelClient(p.api_base_url, ApiKeyAuth(self._secret_for(p)), timeout=float(p.timeout_seconds),
+                             transport=self._transports.get(p.code), get_retries=p.max_retries)
+        h = PanelHandle(p.id, p.code, client, UserService(client), GroupService(client), fp)
+        self._handles[panel_id] = h
+        return h
+
+    async def default(self) -> PanelHandle:
+        """The preferred active panel (used by admin tools that are not tied to a specific service)."""
+        async with self._sf() as s:
+            p = (await s.execute(select(Panel).where(Panel.is_active.is_(True)).order_by(Panel.priority, Panel.id).limit(1))).scalar_one_or_none()
+        if p is None:
+            raise PanelConfigError("no active panel configured")
+        return await self.handle(p.id)
+
+    async def invalidate(self, panel_id: int) -> None:
+        h = self._handles.pop(panel_id, None)
+        if h:
+            await h.client.close()
+
+    async def close(self) -> None:
+        for h in list(self._handles.values()):
+            await h.client.close()
+        self._handles.clear()
+
+    # ---------------- bootstrap / CRUD ----------------
+    async def ensure_default_panel(self, api_base_url: str, secret_env: str = "EMAD_API_KEY") -> Panel:
+        """First start: turn the legacy single-panel env configuration into panel #1 and back-fill ownership. Idempotent."""
+        async with self._sf() as s, s.begin():
+            existing = (await s.execute(select(Panel).order_by(Panel.id).limit(1))).scalar_one_or_none()
+            if existing is None:
+                existing = Panel(code="EMAD-Panel-01", name="EMAD Panel 1", api_base_url=normalize_dashboard_or_host(api_base_url),
+                                 secret_env=secret_env, priority=10, tags=[], description="migrated from EMAD_PANEL_URL")
+                s.add(existing)
+                await s.flush()
+            pid = existing.id
+            for sub in (await s.execute(select(Subscription).where(Subscription.panel_id.is_(None)))).scalars():
+                sub.panel_id = pid
+            from app.database.models import Order
+            for o in (await s.execute(select(Order).where(Order.panel_id.is_(None)))).scalars():
+                o.panel_id = pid
+            for plan in (await s.execute(select(Plan))).scalars():
+                has = (await s.execute(select(ProductPanel.id).where(ProductPanel.plan_id == plan.id).limit(1))).first()
+                if not has and plan.panel_group_ids:
+                    s.add(ProductPanel(plan_id=plan.id, panel_id=pid, group_ids=list(plan.panel_group_ids), is_default=True))
+            return existing
+
+    async def add_panel(self, *, code: str, name: str, api_base_url: str, dashboard_url: str | None = None, secret_env: str | None = None,
+                        secret_plain: str | None = None, admin_id: int = 0, **extra) -> Panel:
+        if not re.fullmatch(r"[A-Za-z0-9_-]{3,48}", code):
+            raise PanelConfigError("invalid panel code")
+        api = validate_api_base_url(api_base_url)
+        enc = None
+        if secret_plain:
+            if not self._box.enabled:
+                raise PanelConfigError("FERNET_KEY is required to store a panel key in the database (or use secret_env)")
+            enc = self._box.encrypt(secret_plain)
+        if not secret_env and not enc:
+            raise PanelConfigError("provide secret_env (preferred) or a key to encrypt")
+        async with self._sf() as s, s.begin():
+            p = Panel(code=code, name=name, api_base_url=api, dashboard_url=dashboard_url, secret_env=secret_env, secret_enc=enc,
+                      tags=extra.pop("tags", []), **extra)
+            s.add(p)
+            await s.flush()
+            await repo.audit(s, admin_id, "panel_added", f"{code} {api}")
+            return p
+
+    async def log_event(self, panel_id: int, kind: str, operation: str | None, message: str, correlation_id: str | None = None) -> None:
+        from app.config.logging import redact
+        async with self._sf() as s, s.begin():
+            s.add(PanelEvent(panel_id=panel_id, kind=kind, operation=operation, message=redact(message)[:300], correlation_id=correlation_id))
+
+    async def record_error(self, panel_id: int, operation: str, exc: Exception) -> str:
+        corr = uuid.uuid4().hex[:12]
+        await self.log_event(panel_id, "error", operation, f"{type(exc).__name__}: {exc}", corr)
+        return corr
+
+    # ---------------- health & capabilities ----------------
+    async def health_check(self, panel_id: int) -> tuple[bool, str]:
+        """Shallow reachability + authenticated read (list groups). Does NOT prove write capabilities."""
+        try:
+            h = await self.handle(panel_id)
+            groups = await h.groups.list_groups(refresh=True)
+            ok, detail = True, f"ok ({len(groups)} groups)"
+        except (PanelError, PanelConfigError) as exc:
+            ok, detail = False, f"{type(exc).__name__}: {exc}"
+            if isinstance(exc, PanelError):
+                await self.record_error(panel_id, "health", exc)
+        async with self._sf() as s, s.begin():
+            p = await s.get(Panel, panel_id)
+            p.health, p.last_checked_at = ("healthy" if ok else "down"), repo.utcnow()
+            p.last_error = None if ok else detail[:300]
+            await self._set_cap(s, panel_id, "list_groups", "verified" if ok else "failed", detail)
+        return ok, detail
+
+    async def _set_cap(self, s: AsyncSession, panel_id: int, cap: str, status: str, evidence: str) -> None:
+        row = (await s.execute(select(PanelCapability).where(PanelCapability.panel_id == panel_id, PanelCapability.capability == cap))).scalar_one_or_none()
+        if row is None:
+            row = PanelCapability(panel_id=panel_id, capability=cap)
+            s.add(row)
+        row.status, row.evidence, row.verified_at = status, evidence[:300], repo.utcnow()
+
+    async def verify_write_capabilities(self, panel_id: int, group_id: int, admin_id: int = 0) -> dict[str, str]:
+        """Throw-away test user lifecycle (create -> get -> extend -> add traffic -> disable -> enable -> delete)."""
+        h = await self.handle(panel_id)
+        name = f"viva_probe_{uuid.uuid4().hex[:8]}"
+        results: dict[str, str] = {}
+
+        async def step(cap: str, coro):
+            try:
+                out = await coro
+                results[cap] = "verified"
+                await self._cap(panel_id, cap, "verified", "probe ok")
+                return out
+            except (PanelError, PanelConfigError) as exc:
+                results[cap] = "failed"
+                await self._cap(panel_id, cap, "failed", f"{type(exc).__name__}: {exc}")
+                await self.record_error(panel_id, f"probe:{cap}", exc)
+                return None
+
+        created = await step("create_user", h.users.create_user(build_create_payload(name, [group_id], 0.001, 1, "VIVA capability probe")))
+        if created is not None:
+            await self._cap(panel_id, "subscription_url", "verified" if created.subscription_url else "failed",
+                            "subscription_url present" if created.subscription_url else "empty subscription_url")
+            u = await step("get_user", h.users.get_user(name))
+            if u is not None:
+                await self._cap(panel_id, "get_usage", "verified", f"used_traffic={u.used_traffic}")
+            await step("extend", h.users.modify_user(name, {"expire": 0}))
+            await step("add_traffic", h.users.modify_user(name, {"data_limit": 2 * 1024 ** 2}))
+            await step("disable", h.users.modify_user(name, {"status": "disabled"}))
+            await step("enable", h.users.modify_user(name, {"status": "active"}))
+            await step("delete", h.users.delete_user(name))
+        async with self._sf() as s, s.begin():
+            await repo.audit(s, admin_id, "panel_write_probe", f"{panel_id} {results}")
+        return results
+
+    async def _cap(self, panel_id, cap, status, evidence):
+        async with self._sf() as s, s.begin():
+            await self._set_cap(s, panel_id, cap, status, evidence)
+
+    async def cap_status(self, panel_id: int, cap: str) -> str:
+        async with self._sf() as s:
+            row = (await s.execute(select(PanelCapability.status).where(PanelCapability.panel_id == panel_id, PanelCapability.capability == cap))).scalar_one_or_none()
+        return row or "unverified"
+
+    async def supports(self, panel_id: int, cap: str, *, strict: bool = False) -> bool:
+        """strict=True (destructive/optional operations) needs a verified capability; otherwise only 'failed' blocks."""
+        st = await self.cap_status(panel_id, cap)
+        return st == "verified" if strict else st != "failed"
+
+    # ---------------- allocation ----------------
+    async def sold_count(self, s: AsyncSession, panel_id: int, plan_id: int | None = None) -> int:
+        from app.database.models import Order
+        q = select(func.count(Subscription.id)).where(Subscription.panel_id == panel_id, Subscription.status != "deleted")
+        if plan_id is not None:
+            q = q.join(Order, Order.id == Subscription.order_id).where(Order.plan_id == plan_id)
+        return (await s.execute(q)).scalar_one()
+
+    async def allocate(self, s: AsyncSession, plan_id: int, *, policy: str | None = None, forced_panel_id: int | None = None,
+                       exclude: set[int] | None = None) -> Choice:
+        policy = policy or (await repo.get_setting(s, "panel_allocation_policy", "priority"))
+        exclude = exclude or set()
+        has_any = (await s.execute(select(ProductPanel.id).where(ProductPanel.plan_id == plan_id).limit(1))).first()
+        if not has_any:                                   # legacy plan created before multi-panel: assign to the preferred panel
+            plan = await s.get(Plan, plan_id)
+            dp = (await s.execute(select(Panel).where(Panel.is_active.is_(True)).order_by(Panel.priority, Panel.id).limit(1))).scalar_one_or_none()
+            if plan is not None and dp is not None and plan.panel_group_ids:
+                s.add(ProductPanel(plan_id=plan_id, panel_id=dp.id, group_ids=list(plan.panel_group_ids), is_default=True))
+                await s.flush()
+        rows = (await s.execute(select(ProductPanel, Panel).join(Panel, Panel.id == ProductPanel.panel_id).where(ProductPanel.plan_id == plan_id))).all()
+        cands = []
+        for pp, p in rows:
+            if p.id in exclude or not p.is_active or not p.sales_enabled or not pp.group_ids:
+                continue
+            if p.health == "down" and forced_panel_id != p.id:
+                continue
+            cands.append((pp, p))
+        if forced_panel_id is not None:
+            cands = [(pp, p) for pp, p in cands if p.id == forced_panel_id]
+            if not cands:
+                raise NoPanelAvailable("the selected panel cannot provide this product right now")
+            return Choice(cands[0][1], list(cands[0][0].group_ids), "forced")
+        if not cands:
+            raise NoPanelAvailable("no active panel is assigned to this product")
+        if policy == "manual":
+            default = [(pp, p) for pp, p in cands if pp.is_default]
+            if not default:
+                raise NoPanelAvailable("the product's default panel is unavailable")
+            return Choice(default[0][1], list(default[0][0].group_ids), "manual-default")
+        if policy == "capacity":
+            scored = []
+            for pp, p in cands:
+                sold = await self.sold_count(s, p.id)
+                sold_plan = await self.sold_count(s, p.id, plan_id)
+                if p.capacity_limit is not None and sold >= p.capacity_limit:
+                    continue
+                if pp.quota_limit is not None and sold_plan >= pp.quota_limit:
+                    continue
+                remaining = (p.capacity_limit - sold) if p.capacity_limit is not None else 10 ** 9
+                scored.append((-remaining, p.priority, p.id, pp, p))
+            if not scored:
+                raise NoPanelAvailable("all assigned panels are at capacity")
+            scored.sort(key=lambda t: t[:3])
+            return Choice(scored[0][4], list(scored[0][3].group_ids), "capacity")
+        # priority (default): defaults first only as tie-breaker, honoring explicit panel priority
+        cands.sort(key=lambda t: (t[1].priority, not t[0].is_default, t[1].id))
+        return Choice(cands[0][1], list(cands[0][0].group_ids), "priority")
+
+    async def failover_choice(self, s: AsyncSession, plan_id: int, failed_panel_id: int) -> Choice | None:
+        plan = await s.get(Plan, plan_id) if plan_id else None
+        if plan is None or not plan.failover_allowed:
+            return None
+        try:
+            return await self.allocate(s, plan_id, exclude={failed_panel_id})
+        except NoPanelAvailable:
+            return None
+
+    async def user_exists(self, panel_id: int, username: str) -> bool | None:
+        """True/False if the panel answered, None if it could not be asked (then failover must NOT happen)."""
+        try:
+            h = await self.handle(panel_id)
+            await h.users.get_user(username)
+            return True
+        except PanelNotFound:
+            return False
+        except (PanelError, PanelConfigError):
+            return None
+
+
+async def set_product_panel_groups(s: AsyncSession, plan_id: int, panel_id: int, group_ids: list[int], *, is_default: bool = True) -> None:
+    row = (await s.execute(select(ProductPanel).where(ProductPanel.plan_id == plan_id, ProductPanel.panel_id == panel_id))).scalar_one_or_none()
+    if row is None:
+        s.add(ProductPanel(plan_id=plan_id, panel_id=panel_id, group_ids=list(group_ids), is_default=is_default))
+    else:
+        row.group_ids = list(group_ids)
+    await s.flush()

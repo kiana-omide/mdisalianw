@@ -1,0 +1,54 @@
+"""Small catalog-based i18n (fa / en / ru). Persian is the source language and the fallback.
+
+NOTE: English and Russian texts were written by the developer, not by native reviewers - they must be reviewed before launch."""
+from __future__ import annotations
+
+LANGS = ("fa", "en", "ru")
+LANG_NAMES = {"fa": "🇮🇷 فارسی", "en": "🇬🇧 English", "ru": "🇷🇺 Русский"}
+RTL = {"fa"}
+
+CATALOG: dict[str, dict[str, str]] = {
+    "fa": {
+        "m.buy": "🛒 سفارش سرویس جدید", "m.trial": "🎁 سرویس تست", "m.account": "🪪 حساب کاربری", "m.subs": "📦 سرویس‌های شما",
+        "m.topup": "💳 افزایش موجودی", "m.tutorial": "📚 آموزش اتصال", "m.support": "🛟 پشتیبانی",
+        "placeholder": "از منوی VIVA یک گزینه انتخاب کنید",
+        "welcome": "👋 به Viva VPN خوش اومدی! 💛\n\n🌐 خرید و تمدید سرویس VPN\n⚡ اتصال پایدار و قیمت مناسب\n\n👇 برای خرید، تمدید یا دریافت راهنمایی، یکی از گزینه‌های زیر رو انتخاب کن.\n\n🛟 پشتیبانی: {support}",
+        "back": "🔙 بازگشت", "home": "🏠 منوی اصلی", "lang.pick": "🌐 زبان خود را انتخاب کنید:", "lang.saved": "✅ زبان تغییر کرد.",
+        "acct.title": "🪪 | <b>حساب کاربری</b>", "acct.id": "شناسه عددی", "acct.balance": "موجودی شما", "acct.joined": "تاریخ عضویت", "acct.today": "تاریخ امروز",
+        "toman": "تومان", "buy.pick": "🛒 <b>سرویس مورد نظر خود را انتخاب کنید:</b>", "buy.custom": "🎛 حجم دلخواه",
+        "support.title": "🛟 <b>پشتیبانی</b>\nیکی از گزینه‌ها را انتخاب کنید:",
+        "tickets.new": "➕ تیکت جدید", "tickets.mine": "🎫 تیکت‌های من",
+    },
+    "en": {
+        "m.buy": "🛒 Order a new service", "m.trial": "🎁 Free trial", "m.account": "🪪 My account", "m.subs": "📦 My services",
+        "m.topup": "💳 Top up wallet", "m.tutorial": "📚 Setup guide", "m.support": "🛟 Support",
+        "placeholder": "Choose an option from the VIVA menu",
+        "welcome": "👋 Welcome to Viva VPN! 💛\n\n🌐 Buy and renew VPN services\n⚡ Stable connection, fair prices\n\n👇 Choose an option below to buy, renew or get help.\n\n🛟 Support: {support}",
+        "back": "🔙 Back", "home": "🏠 Main menu", "lang.pick": "🌐 Choose your language:", "lang.saved": "✅ Language updated.",
+        "acct.title": "🪪 | <b>My account</b>", "acct.id": "Numeric ID", "acct.balance": "Your balance", "acct.joined": "Member since", "acct.today": "Today",
+        "toman": "Toman", "buy.pick": "🛒 <b>Choose a service:</b>", "buy.custom": "🎛 Custom volume",
+        "support.title": "🛟 <b>Support</b>\nChoose an option:",
+        "tickets.new": "➕ New ticket", "tickets.mine": "🎫 My tickets",
+    },
+    "ru": {
+        "m.buy": "🛒 Заказать сервис", "m.trial": "🎁 Пробный доступ", "m.account": "🪪 Мой аккаунт", "m.subs": "📦 Мои сервисы",
+        "m.topup": "💳 Пополнить баланс", "m.tutorial": "📚 Инструкция", "m.support": "🛟 Поддержка",
+        "placeholder": "Выберите пункт меню VIVA",
+        "welcome": "👋 Добро пожаловать в Viva VPN! 💛\n\n🌐 Покупка и продление VPN-сервисов\n⚡ Стабильное соединение и честные цены\n\n👇 Выберите пункт ниже, чтобы купить, продлить или получить помощь.\n\n🛟 Поддержка: {support}",
+        "back": "🔙 Назад", "home": "🏠 Главное меню", "lang.pick": "🌐 Выберите язык:", "lang.saved": "✅ Язык изменён.",
+        "acct.title": "🪪 | <b>Мой аккаунт</b>", "acct.id": "Числовой ID", "acct.balance": "Ваш баланс", "acct.joined": "Дата регистрации", "acct.today": "Сегодня",
+        "toman": "томан", "buy.pick": "🛒 <b>Выберите сервис:</b>", "buy.custom": "🎛 Свой объём",
+        "support.title": "🛟 <b>Поддержка</b>\nВыберите действие:",
+        "tickets.new": "➕ Новый тикет", "tickets.mine": "🎫 Мои тикеты",
+    },
+}
+
+
+def t(lang: str, key: str, **kw) -> str:
+    text = CATALOG.get(lang, {}).get(key) or CATALOG["fa"].get(key) or key
+    return text.format(**kw) if kw else text
+
+
+def norm_lang(code: str | None) -> str:
+    c = (code or "fa")[:2].lower()
+    return c if c in LANGS else "fa"

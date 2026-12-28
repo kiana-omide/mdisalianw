@@ -1,0 +1,40 @@
+"""Internal Viva reward credit (NOT Telegram Stars). Separate ledger, integer units, never negative, idempotent."""
+from __future__ import annotations
+
+from sqlalchemy import update
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.database import repositories as repo
+from app.database.models import CreditTransaction, Customer
+
+
+async def adjust_credit(session: AsyncSession, telegram_id: int, amount: int, kind: str, key: str, *, reason: str | None = None,
+                        admin_id: int | None = None) -> int | None:
+    """Returns the new balance, or None when the change is invalid / the balance is insufficient / the key was already applied."""
+    if amount == 0:
+        return None
+    c = await repo.get_customer(session, telegram_id)
+    if c is None:
+        return None
+    try:
+        async with session.begin_nested():
+            session.add(CreditTransaction(telegram_id=telegram_id, amount=amount, balance_before=0, balance_after=0, kind=kind,
+                                          reason=reason, admin_id=admin_id, idempotency_key=key))
+            await session.flush()
+    except IntegrityError:
+        return None
+    stmt = update(Customer).where(Customer.telegram_id == telegram_id).values(viva_credit=Customer.viva_credit + amount)
+    if amount < 0:
+        stmt = stmt.where(Customer.viva_credit + amount >= 0)
+    res = await session.execute(stmt)
+    if res.rowcount != 1:
+        from sqlalchemy import delete
+        await session.execute(delete(CreditTransaction).where(CreditTransaction.idempotency_key == key))
+        return None
+    await session.refresh(c)
+    from sqlalchemy import select
+    tx = (await session.execute(select(CreditTransaction).where(CreditTransaction.idempotency_key == key))).scalar_one()
+    tx.balance_after, tx.balance_before = c.viva_credit, c.viva_credit - amount
+    await repo.audit(session, admin_id or 0, "credit_adjust", f"{telegram_id} {amount} {reason or ''}"[:300])
+    return c.viva_credit
